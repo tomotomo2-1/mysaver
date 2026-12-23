@@ -1,6 +1,6 @@
 # ====================================================
 # プロゼ民掲示板 - バックエンドサーバー (app.py)
-# Hugging Face ZeroGPU / Gradio マウント完全対応・Ver.6.5 Secret連携版
+# 純粋 FastAPI 版（Gradio / ZeroGPU 非依存）
 # ====================================================
 import os
 import re
@@ -8,31 +8,17 @@ import json
 import time
 import uuid
 import hmac
-import base64
 import hashlib
 import secrets
 import tempfile
 import threading
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+from datetime import timezone, timedelta
+from typing import Optional, Dict, Any
 
 from fastapi import FastAPI, HTTPException, Request, Header
-from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-
-# Hugging Face Space 環境ではデフォルトで GRADIO_SSR_MODE=True になるため、
-# Node.js の SSR プロキシがポート 7860 を奪わないよう import 前に無効化する
-os.environ["GRADIO_SSR_MODE"] = "false"
-
-import spaces
-import gradio as gr
-
-
-@spaces.GPU
-def dummy_gpu_warmup():
-    return "ready"
-
 
 try:
     from huggingface_hub import HfApi, hf_hub_download
@@ -41,7 +27,7 @@ except ImportError:
     HF_HUB_AVAILABLE = False
 
 # ====================================================
-# 環境変数・設定定数（秘密情報はすべてHugging Face SpaceのSecret/変数から取得）
+# 環境変数・設定定数（秘密情報はすべてホスティング先の環境変数/Secretから取得）
 # ====================================================
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
@@ -65,7 +51,7 @@ NG_WORDS = [
 
 app = FastAPI(title="Prozemi BBS Backend (Ver.6.5)")
 
-# CORS設定（外部ホストからのAPI接続も許可）
+# CORS設定（外部ホストからのAPI接続を許可）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -131,11 +117,9 @@ def normalize_db(loaded: Dict[str, Any]) -> Dict[str, Any]:
     base = default_db_structure()
     if not isinstance(loaded, dict):
         return base
-    # 既存キーをすべて保持しつつ、不足している基本キーを補完
     merged = dict(loaded)
     for key, default_val in base.items():
         if key not in merged or not isinstance(merged[key], type(default_val)):
-            # posts は dict 形式で来る場合もあるため配列に正規化
             if key == "posts" and isinstance(merged.get("posts"), dict):
                 flat_posts = []
                 for tid, arr in merged["posts"].items():
@@ -172,14 +156,14 @@ def load_json_from_hf_or_local(filename: str, default_fn) -> Dict[str, Any]:
             sync_state["lastSavedAt"] = int(time.time() * 1000)
             return loaded
         except Exception as e:
-            print(f"[HF Load Skip: {filename}] {e}")
+            print(f"[HF Load Skip: {filename}] {e}", flush=True)
 
     if os.path.exists(filename):
         try:
             with open(filename, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
-            print(f"[Local Load Error: {filename}] {e}")
+            print(f"[Local Load Error: {filename}] {e}", flush=True)
 
     return default_fn()
 
@@ -230,7 +214,7 @@ def sync_file_to_hf(filename: str, data_obj: Any, lock: threading.Lock, commit_m
             sync_state["lastSavedAt"] = int(time.time() * 1000)
         return True
     except Exception as e:
-        print(f"[HF Sync Error: {filename}] {e}")
+        print(f"[HF Sync Error: {filename}] {e}", flush=True)
         return False
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -311,7 +295,6 @@ def validate_post_content(text: str, client_ip: str, is_admin: bool = False, ski
                 detail=f"連投防止のため、あと {remain} 秒お待ちください。",
             )
 
-    # [PIXEL:...], [IMG:...], [FILE:...], [POLL:...] 内の base64 文字列を誤検知しないよう除外してチェック
     cleaned_for_ng = re.sub(r"\[(PIXEL|IMG|FILE):[^\]]+\]", "", text)
     normalized = re.sub(r"\s+", "", cleaned_for_ng).lower()
     all_ng = list(NG_WORDS) + [str(w) for w in board_db.get("ngWords", []) if w]
@@ -378,16 +361,6 @@ class BbsPollVoteReq(BaseModel):
     name: Optional[str] = "名無しプロゼ民"
 
 
-class BbsDmReq(BaseModel):
-    from_uid: Optional[str] = None
-    fromName: Optional[str] = "名無しプロゼ民"
-    to: str
-    toName: Optional[str] = ""
-    text: str
-
-    model_config = {"extra": "allow"}
-
-
 class BbsPresenceReq(BaseModel):
     uid: str
     name: Optional[str] = "名無しプロゼ民"
@@ -446,7 +419,7 @@ def admin_manual_sync(authorization: Optional[str] = Header(None)):
     if not sync_state["hfConfigured"]:
         raise HTTPException(
             status_code=400,
-            detail="HF_TOKEN と HF_DATASET_REPO が Space の環境変数(Secret)に設定されていません",
+            detail="HF_TOKEN と HF_DATASET_REPO が環境変数(Secret)に設定されていません",
         )
     with data_lock:
         save_local_json()
@@ -875,7 +848,6 @@ def save_game_score(req: GameScoreSaveReq):
 
 # ====================================================
 # ルート直下 静的ファイル配信
-# ※ /{filename} のワイルドカードを使うと Gradio の /config 等が 404 になるため個別登録にする
 # ====================================================
 STATIC_FILES_WHITELIST = {
     "index.html": "text/html; charset=utf-8",
@@ -904,59 +876,24 @@ for _static_name, _media_type in STATIC_FILES_WHITELIST.items():
 
 @app.get("/")
 def root_status():
-    """ルート(/)アクセス時に index.html または稼働ステータスHTMLを返す（ヘルスチェック200保証）。"""
-    try:
-        if os.path.exists("index.html"):
-            return FileResponse("index.html", media_type="text/html; charset=utf-8")
-    except Exception as exc:
-        print(f"[Root] Failed to serve index.html: {exc!r}", flush=True)
+    if os.path.exists("index.html"):
+        return FileResponse("index.html", media_type="text/html; charset=utf-8")
     return HTMLResponse(
         content=(
             "<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'>"
             "<title>Prozemi BBS Backend</title></head>"
             "<body style='font-family:sans-serif;padding:24px;line-height:1.7;'>"
             "<h1>✅ Prozemi BBS Backend Running</h1>"
-            "<p>ZeroGPU / FastAPI バックエンドは正常に稼働しています。</p>"
-            "<ul>"
-            "<li><a href='/api/health'>/api/health（疎通確認JSON）</a></li>"
-            "<li><a href='/config'>/config（Gradio設定JSON）</a></li>"
-            "</ul></body></html>"
+            "<p>FastAPI バックエンドは正常に稼働しています。</p>"
+            "<ul><li><a href='/api/health'>/api/health（疎通確認JSON）</a></li></ul>"
+            "</body></html>"
         ),
         status_code=200,
     )
 
 
-# ====================================================
-# ZeroGPU 起動チェック突破 ＋ Gradio マウント（/）
-# ・FastAPI の /api/* ルートを先に登録しているため、API を生かしたまま
-#   Hugging Face 側が期待するルート直下の /config 等を Gradio で応答できる
-# ・Uvicorn を直接起動する場合は Blocks.launch() のフックが走らないため、
-#   spaces.zero.startup() を明示的に呼び出して @spaces.GPU 関数を登録する
-# ====================================================
-with gr.Blocks(title="Prozemi BBS ZeroGPU Worker") as _zero_gpu_demo:
-    gr.Markdown("Prozemi BBS ZeroGPU Worker Ready")
-    _dummy_btn = gr.Button("Ping GPU")
-    _dummy_out = gr.Textbox(visible=False)
-    _dummy_btn.click(fn=dummy_gpu_warmup, outputs=_dummy_out)
-
-app = gr.mount_gradio_app(app, _zero_gpu_demo, path="/", ssr_mode=False)
-
 if __name__ == "__main__":
     import uvicorn
 
-    # HF Spaces (Gradio SDK) の標準プロキシ先ポートは 7860
-    port = int(os.environ.get("GRADIO_SERVER_PORT") or os.environ.get("PORT") or 7860)
-
-    # ZeroGPU の起動時チェック（No @spaces.GPU function detected during startup）を突破する
-    try:
-        from spaces import zero as _spaces_zero
-        if hasattr(_spaces_zero, "startup"):
-            _spaces_zero.startup()
-            print("[Startup] ZeroGPU startup report sent via spaces.zero.startup().", flush=True)
-        else:
-            print("[Startup] spaces.zero.startup() not available; continuing without explicit report.", flush=True)
-    except Exception as _zero_err:
-        print(f"[Startup] ZeroGPU startup report skipped/failed: {_zero_err!r}", flush=True)
-
-    print(f"[Startup] Starting Uvicorn (FastAPI + Gradio at /, SSR disabled) on 0.0.0.0:{port} ...", flush=True)
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port, access_log=True)
